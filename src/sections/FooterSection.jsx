@@ -14,6 +14,8 @@ const ROUTE_LINKS = {
   'White Backgrounds':    '/white-background-product-photos',
   'Image Size Guide':     '/guides/product-image-size-guide',
   'Pricing':          '/#pricing',
+  'Help Center':      '/contact',
+  'Contact Us':       '/contact',
   'Privacy Policy':   '/privacy-policy',
   'Terms of Service': '/terms',
   'Delete Account':   '/account-deletion',

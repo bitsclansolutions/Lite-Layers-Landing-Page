@@ -21,6 +21,7 @@ import PricingPage         from './pages/PricingPage';
 import DashboardPage       from './pages/DashboardPage';
 import AdminPage           from './pages/AdminPage';
 import PaymentSuccessPage  from './pages/PaymentSuccessPage';
+import ContactPage         from './pages/ContactPage';
 import FreeToolsPage       from './pages/seo/FreeToolsPage';
 import SeoRoute            from './pages/seo/SeoRoute';
 
@@ -64,6 +65,7 @@ export default function AppRoutes() {
             <Route path="/account-deletion" element={<AccountDeletionPage />} />
             <Route path="/login"            element={<LoginPage />}           />
             <Route path="/pricing"          element={<PricingPage />}         />
+            <Route path="/contact"          element={<ContactPage />}         />
             <Route path="/success"          element={<PaymentSuccessPage />}  />
             <Route path={TOOLS_INDEX.slug}  element={<FreeToolsPage />}       />
             <Route path="/dashboard"        element={

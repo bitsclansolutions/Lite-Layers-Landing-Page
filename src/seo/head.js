@@ -22,6 +22,7 @@ const STATIC = {
   '/privacy-policy':   { title: `Privacy Policy | ${BRAND}`, description: 'How Lite Layers collects, uses and protects your data.' },
   '/terms':            { title: `Terms of Service | ${BRAND}`, description: 'The terms that apply when you use the Lite Layers app.' },
   '/account-deletion': { title: `Delete Your Account | ${BRAND}`, description: 'How to delete your Lite Layers account and data.' },
+  '/contact':          { title: `Contact Us & Support | ${BRAND}`, description: 'Get help with the Lite Layers app, your plan or your account. Send us a message or email support@litelayers.app.' },
   '/pricing':          { title: `Pricing | ${BRAND}`, description: `Start free with ${FREE_PLAN_SUMMARY}. Paid plans from ${FREE_PLAN.paidFrom} a month.` },
 };
 

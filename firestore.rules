@@ -108,6 +108,36 @@ service cloud.firestore {
       allow read, write: if false;
     }
 
+    // ── contact form messages ───────────────────────────────────
+    // Anyone (signed in or not) may send a message from /contact; only admins
+    // can read, mark or delete them. Keep in sync with src/constants/contact.js.
+    function contactTopics() {
+      return ['general', 'support', 'billing', 'account', 'feedback', 'partnership'];
+    }
+
+    function isValidContactMessage(d) {
+      return d.keys().hasOnly(['name', 'email', 'topic', 'message', 'uid', 'status', 'createdAt'])
+          && d.keys().hasAll(['name', 'email', 'topic', 'message', 'status', 'createdAt'])
+          && d.name is string    && d.name.size() > 0     && d.name.size() <= 100
+          && d.email is string   && d.email.size() <= 200
+          && d.email.matches('^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$')
+          && d.message is string && d.message.size() >= 10 && d.message.size() <= 5000
+          && d.topic in contactTopics()
+          && d.status == 'new'
+          && d.createdAt == request.time
+          // uid is either absent/null or the sender's own uid
+          && (d.get('uid', null) == null || (isAuthed() && d.uid == request.auth.uid));
+    }
+
+    match /contact_messages/{msgId} {
+      allow create: if isValidContactMessage(request.resource.data);
+      allow read, delete: if isAdmin();
+      // Admins may only change the status (new / read / archived).
+      allow update: if isAdmin()
+                    && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status'])
+                    && request.resource.data.status in ['new', 'read', 'archived'];
+    }
+
     // ── deny everything else ────────────────────────────────────
     match /{document=**} {
       allow read, write: if false;

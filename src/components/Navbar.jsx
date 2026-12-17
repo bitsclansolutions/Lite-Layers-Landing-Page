@@ -13,7 +13,7 @@ const NAV_LINKS = [
   ['Scenes',      '#scenes'     ],
   ['Free Tools',  '/free-tools' ],
   ['Pricing',     '#pricing'    ],
-  ['Contact',     '#contact'    ],
+  ['Contact',     '/contact'    ],
 ];
 
 export default function Navbar() {

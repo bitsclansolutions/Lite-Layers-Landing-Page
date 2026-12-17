@@ -1,0 +1,66 @@
+# Lite Layers — Apache / LiteSpeed config for the built site (dist/).
+#
+# The build writes one HTML file per public page:
+#   /                    -> index.html
+#   /contact             -> contact.html
+#   /guides/some-guide   -> guides/some-guide.html
+# and spa.html, the empty app shell for every other route (/dashboard, /admin,
+# /login, ...). Without these rules a direct visit to /contact looks for a file
+# or folder literally named "contact", finds none, and the server answers 404.
+# Clicking a link inside the site works only because React Router handles it
+# in the browser without asking the server.
+
+Options -MultiViews -Indexes
+DirectoryIndex index.html
+# Don't 301 /guides -> /guides/ just because a "guides" folder exists.
+DirectorySlash Off
+
+<IfModule mod_rewrite.c>
+  RewriteEngine On
+  RewriteBase /
+
+  # Force HTTPS.
+  RewriteCond %{HTTPS} !=on
+  RewriteCond %{HTTP:X-Forwarded-Proto} !https
+  RewriteRule ^ https://%{HTTP_HOST}%{REQUEST_URI} [R=301,L,NE]
+
+  # The API is served by the Node server (server.js); never rewrite it here.
+  RewriteRule ^api(/|$) - [L]
+
+  # Home page.
+  RewriteRule ^$ index.html [L]
+
+  # Drop trailing slashes: /contact/ -> /contact
+  RewriteRule ^(.+)/$ /$1 [R=301,L]
+
+  # Real files (JS, CSS, images, sitemap.xml, robots.txt, *.html) as-is.
+  RewriteCond %{REQUEST_FILENAME} -f
+  RewriteRule ^ - [L]
+
+  # Clean URLs: /contact -> contact.html, /guides/x -> guides/x.html
+  RewriteCond %{DOCUMENT_ROOT}/$1.html -f [OR]
+  RewriteCond %{REQUEST_FILENAME}.html -f
+  RewriteRule ^(.+)$ $1.html [L]
+
+  # Everything else (dashboard, admin, login, unknown paths): the app shell.
+  # React Router shows the right page, or the Not Found page.
+  RewriteRule ^ spa.html [L]
+</IfModule>
+
+# Caching: HTML always revalidated so a new deploy shows up immediately.
+# (JS/CSS in /assets have content hashes in their names, so they can be cached long.)
+<IfModule mod_headers.c>
+  <FilesMatch "\.html$">
+    Header set Cache-Control "no-cache"
+  </FilesMatch>
+</IfModule>
+<IfModule mod_expires.c>
+  ExpiresActive On
+  ExpiresByType text/html "access plus 0 seconds"
+  ExpiresByType application/javascript "access plus 1 year"
+  ExpiresByType text/css "access plus 1 year"
+</IfModule>
+
+<IfModule mod_deflate.c>
+  AddOutputFilterByType DEFLATE text/html text/css application/javascript application/json image/svg+xml text/xml application/xml text/plain
+</IfModule>

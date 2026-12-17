@@ -8,17 +8,19 @@ import {
   Upload, Trash2, Eye, EyeOff, RefreshCw, Search, CheckCircle,
   AlertCircle, ArrowUp, ArrowDown, Plus, ExternalLink, BarChart2,
   TrendingUp, ToggleLeft, ToggleRight, Shield, Activity,
-  Camera, Loader, Pencil, Settings, Tag,
+  Camera, Loader, Pencil, Settings, Tag, CheckSquare, Square, Check,
+  Mail, Inbox, Archive, Reply,
 } from 'lucide-react';
 import {
   collection, onSnapshot, addDoc, updateDoc, deleteDoc,
-  doc, query, orderBy, serverTimestamp, limit,
+  doc, query, orderBy, serverTimestamp, limit, writeBatch,
 } from 'firebase/firestore';
 import { updateProfile } from 'firebase/auth';
 import { useT } from '../context/ThemeContext';
 import { useAuth } from '../context/AuthContext';
 import { db, auth } from '../firebase';
 import Select from '../components/Select';
+import { topicLabel } from '../constants/contact';
 
 /* ─── constants ──────────────────────────────────────────────── */
 const ADMIN_NAV = [
@@ -26,6 +28,7 @@ const ADMIN_NAV = [
   { id: 'users',       label: 'Users',         icon: Users           },
   { id: 'scenes',      label: 'Preset Scenes', icon: ImageIcon       },
   { id: 'categories',  label: 'Categories',    icon: Tag             },
+  { id: 'messages',    label: 'Messages',      icon: Mail            },
   { id: 'revenue',     label: 'Revenue',       icon: DollarSign      },
   { id: 'settings',    label: 'Settings',      icon: Settings        },
 ];
@@ -599,21 +602,56 @@ function AdminUsers({ t }) {
 }
 
 /* ─── scenes tab ─────────────────────────────────────────────── */
+
+// "marble-studio_01.jpg" → "Marble Studio 01"
+function titleFromFileName(name) {
+  return name
+    .replace(/\.[^.]+$/, '')
+    .replace(/[_\-.]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .replace(/\b\w/g, c => c.toUpperCase());
+}
+
+// Runs fn over items with at most `n` in flight at once.
+async function runPool(items, n, fn) {
+  let next = 0;
+  const worker = async () => {
+    while (next < items.length) {
+      const i = next++;
+      await fn(items[i], i);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(n, items.length) }, worker));
+}
+
+const UPLOAD_CONCURRENCY = 3;
+const DELETE_CONCURRENCY = 4;
+
 function AdminScenes({ t, user, onTabChange }) {
   const [scenes, setScenes]           = useState([]);
   const [categories, setCategories]   = useState([]);
   const [loading, setLoading]         = useState(true);
   const [activeCatId, setActiveCatId] = useState('all');
+  const [visFilter, setVisFilter]     = useState('all'); // all | visible | hidden
+
+  // upload modal: one or many files, each with its own editable title
   const [uploadOpen, setUploadOpen]   = useState(false);
-  const [uploadFile, setUploadFile]   = useState(null);
-  const [uploadTitle, setUploadTitle] = useState('');
+  const [uploadItems, setUploadItems] = useState([]); // {key, file, preview, title, status, error}
   const [uploadCatId, setUploadCatId] = useState('');
-  const [uploadPreview, setUploadPreview] = useState('');
   const [uploading, setUploading]     = useState(false);
   const [uploadError, setUploadError] = useState('');
+
+  // selection + bulk actions
+  const [selectMode, setSelectMode]   = useState(false);
+  const [selected, setSelected]       = useState(() => new Set());
+  const [bulkBusy, setBulkBusy]       = useState(false);
+  const [bulkDeleteOpen, setBulkDeleteOpen] = useState(false);
+
   const [deletingId, setDeletingId]   = useState(null);
   const [deleteConfirm, setDeleteConfirm] = useState(null);
   const [togglingId, setTogglingId]   = useState(null);
+  const [notice, setNotice]           = useState(null); // {type: 'ok'|'error', text}
   const fileRef = useRef(null);
 
   useEffect(() => {
@@ -626,23 +664,42 @@ function AdminScenes({ t, user, onTabChange }) {
   useEffect(() => {
     const q = query(collection(db, 'preset_scenes'), orderBy('order', 'asc'));
     return onSnapshot(q, snap => {
-      setScenes(snap.docs.map(d => ({ id: d.id, ...d.data() })));
+      const list = snap.docs.map(d => ({ id: d.id, ...d.data() }));
+      setScenes(list);
+      // drop selections for scenes that no longer exist
+      setSelected(prev => {
+        const ids = new Set(list.map(s => s.id));
+        const kept = [...prev].filter(id => ids.has(id));
+        return kept.length === prev.size ? prev : new Set(kept);
+      });
       setLoading(false);
     }, () => setLoading(false));
   }, []);
+
+  // Revoke preview object URLs when the modal list changes or unmounts.
+  const previewsRef = useRef([]);
+  useEffect(() => { previewsRef.current = uploadItems.map(i => i.preview); }, [uploadItems]);
+  useEffect(() => () => previewsRef.current.forEach(u => URL.revokeObjectURL(u)), []);
 
   // hierarchy helpers (2-level: parent → subcategory)
   const parents    = categories.filter(c => !c.parentId);
   const childrenOf = (pid) => categories.filter(c => c.parentId === pid);
   const isLeaf     = (cat) => !categories.some(c => c.parentId === cat.id);
-  const leafCats   = categories.filter(c => isLeaf(c));
+
+  const hiddenCount  = scenes.filter(s => !s.isActive).length;
+  const visibleCount = scenes.length - hiddenCount;
+
+  // Visibility filter first, so the category chip counts match what's shown.
+  const visScenes = visFilter === 'all'
+    ? scenes
+    : scenes.filter(s => (visFilter === 'hidden' ? !s.isActive : s.isActive));
 
   const filteredScenes = (() => {
-    if (activeCatId === 'all') return scenes;
+    if (activeCatId === 'all') return visScenes;
     const cat = categories.find(c => c.id === activeCatId);
     if (!cat) return [];
     const ids = isLeaf(cat) ? [cat.id] : childrenOf(cat.id).map(c => c.id);
-    return scenes.filter(s => ids.includes(s.categoryId));
+    return visScenes.filter(s => ids.includes(s.categoryId));
   })();
 
   const activeCat = categories.find(c => c.id === activeCatId);
@@ -652,48 +709,105 @@ function AdminScenes({ t, user, onTabChange }) {
         : activeCat.name)
     : '';
 
-  function pickFile(file) {
-    if (!file) return;
-    setUploadFile(file);
-    setUploadPreview(URL.createObjectURL(file));
+  /* ── upload ── */
+  function addFiles(fileList) {
+    const files = [...(fileList || [])].filter(f => f.type.startsWith('image/'));
+    if (!files.length) return;
+    setUploadError('');
+    setUploadItems(items => [
+      ...items,
+      ...files.map((file, i) => ({
+        key: `${Date.now()}-${i}-${file.name}`,
+        file,
+        preview: URL.createObjectURL(file),
+        title: titleFromFileName(file.name),
+        status: 'pending',
+        error: '',
+      })),
+    ]);
   }
   function handleFileDrop(e) {
     e.preventDefault();
-    const file = e.dataTransfer?.files?.[0];
-    if (file?.type.startsWith('image/')) pickFile(file);
+    if (!uploading) addFiles(e.dataTransfer?.files);
   }
+  const updateItem = (key, patch) =>
+    setUploadItems(items => items.map(it => (it.key === key ? { ...it, ...patch } : it)));
+  function removeItem(key) {
+    setUploadItems(items => {
+      const it = items.find(x => x.key === key);
+      if (it) URL.revokeObjectURL(it.preview);
+      return items.filter(x => x.key !== key);
+    });
+  }
+
+  async function uploadOne(item, order) {
+    const sig = await adminFetch('/api/admin-sign-upload', 'POST', { folder: 'litelayers/scenes' });
+    const form = new FormData();
+    form.append('file', item.file);
+    form.append('api_key', sig.apiKey);
+    form.append('timestamp', sig.timestamp);
+    form.append('signature', sig.signature);
+    form.append('folder', sig.folder);
+    const resp = await fetch(`https://api.cloudinary.com/v1_1/${sig.cloudName}/image/upload`, {
+      method: 'POST', body: form,
+    });
+    if (!resp.ok) throw new Error('Cloudinary upload failed');
+    const { secure_url, public_id } = await resp.json();
+    const thumbnailUrl = secure_url.replace('/upload/', '/upload/w_600,c_fill,q_auto/');
+    await addDoc(collection(db, 'preset_scenes'), {
+      title: item.title.trim(), imageUrl: secure_url, thumbnailUrl,
+      publicId: public_id, isActive: true, order,
+      createdAt: serverTimestamp(), uploadedBy: user.uid,
+      categoryId: uploadCatId || '',
+    });
+  }
+
   async function handleUpload() {
-    if (!uploadFile || !uploadTitle.trim()) return;
+    const todo = uploadItems.filter(it => it.status !== 'done');
+    if (!todo.length) return;
+    if (todo.some(it => !it.title.trim())) { setUploadError('Every scene needs a title.'); return; }
+
     setUploading(true); setUploadError('');
-    try {
-      const sig = await adminFetch('/api/admin-sign-upload', 'POST', { folder: 'litelayers/scenes' });
-      const form = new FormData();
-      form.append('file', uploadFile);
-      form.append('api_key', sig.apiKey);
-      form.append('timestamp', sig.timestamp);
-      form.append('signature', sig.signature);
-      form.append('folder', sig.folder);
-      const resp = await fetch(`https://api.cloudinary.com/v1_1/${sig.cloudName}/image/upload`, {
-        method: 'POST', body: form,
+    const baseOrder = scenes.reduce((m, s) => Math.max(m, s.order ?? 0), 0) + 1;
+    let failed = 0;
+    await runPool(todo, UPLOAD_CONCURRENCY, async (item, i) => {
+      updateItem(item.key, { status: 'uploading', error: '' });
+      try {
+        await uploadOne(item, baseOrder + i);
+        updateItem(item.key, { status: 'done' });
+      } catch (e) {
+        failed++;
+        updateItem(item.key, { status: 'error', error: e.message || 'Upload failed' });
+      }
+    });
+    setUploading(false);
+
+    if (failed === 0) {
+      closeUpload(true);
+      setNotice({ type: 'ok', text: `Uploaded ${todo.length} scene${todo.length === 1 ? '' : 's'}.` });
+    } else {
+      // keep only the failed ones in the list so they can be retried
+      setUploadItems(items => {
+        items.filter(it => it.status === 'done').forEach(it => URL.revokeObjectURL(it.preview));
+        return items.filter(it => it.status !== 'done');
       });
-      if (!resp.ok) throw new Error('Cloudinary upload failed');
-      const { secure_url, public_id } = await resp.json();
-      const thumbnailUrl = secure_url.replace('/upload/', '/upload/w_600,c_fill,q_auto/');
-      await addDoc(collection(db, 'preset_scenes'), {
-        title: uploadTitle.trim(), imageUrl: secure_url, thumbnailUrl,
-        publicId: public_id, isActive: true, order: scenes.length + 1,
-        createdAt: serverTimestamp(), uploadedBy: user.uid,
-        categoryId: uploadCatId || '',
-      });
-      setUploadOpen(false);
-      setUploadFile(null); setUploadTitle(''); setUploadPreview(''); setUploadCatId('');
-    } catch (e) { setUploadError(e.message); }
-    finally { setUploading(false); }
+      setUploadError(`${failed} of ${todo.length} failed. Fix and press Upload to retry them.`);
+    }
   }
+
+  const closeUpload = (force = false) => {
+    if (uploading && !force) return;
+    uploadItems.forEach(it => URL.revokeObjectURL(it.preview));
+    setUploadOpen(false); setUploadItems([]);
+    setUploadError(''); setUploadCatId('');
+  };
+
+  /* ── single actions ── */
   async function handleToggleActive(scene) {
     setTogglingId(scene.id);
     try { await updateDoc(doc(db, 'preset_scenes', scene.id), { isActive: !scene.isActive }); }
-    catch { /* ignore */ } finally { setTogglingId(null); }
+    catch (e) { setNotice({ type: 'error', text: e.message }); }
+    finally { setTogglingId(null); }
   }
   async function handleDelete() {
     if (!deleteConfirm) return;
@@ -703,24 +817,71 @@ function AdminScenes({ t, user, onTabChange }) {
         sceneId: deleteConfirm.id, publicId: deleteConfirm.publicId,
       });
       setDeleteConfirm(null);
-    } catch (e) { alert(e.message); }
+    } catch (e) { setNotice({ type: 'error', text: e.message }); setDeleteConfirm(null); }
     finally { setDeletingId(null); }
   }
+  // Swap with the neighbour in the list the admin is looking at.
   async function handleReorder(scene, dir) {
-    const idx = scenes.findIndex(s => s.id === scene.id);
+    const list = filteredScenes;
+    const idx = list.findIndex(s => s.id === scene.id);
     const swapIdx = dir === 'up' ? idx - 1 : idx + 1;
-    if (swapIdx < 0 || swapIdx >= scenes.length) return;
-    const swap = scenes[swapIdx];
+    if (swapIdx < 0 || swapIdx >= list.length) return;
+    const swap = list[swapIdx];
     await Promise.all([
       updateDoc(doc(db, 'preset_scenes', scene.id), { order: swap.order }),
       updateDoc(doc(db, 'preset_scenes', swap.id),  { order: scene.order }),
     ]);
   }
-  const closeUpload = () => {
-    if (uploading) return;
-    setUploadOpen(false); setUploadFile(null);
-    setUploadTitle(''); setUploadPreview(''); setUploadError(''); setUploadCatId('');
-  };
+
+  /* ── selection + bulk ── */
+  const toggleSelect = (id) => setSelected(prev => {
+    const next = new Set(prev);
+    if (next.has(id)) next.delete(id); else next.add(id);
+    return next;
+  });
+  const allShownSelected = filteredScenes.length > 0 && filteredScenes.every(s => selected.has(s.id));
+  const selectAllShown = () => setSelected(prev => {
+    const next = new Set(prev);
+    if (allShownSelected) filteredScenes.forEach(s => next.delete(s.id));
+    else filteredScenes.forEach(s => next.add(s.id));
+    return next;
+  });
+  const exitSelect = () => { setSelectMode(false); setSelected(new Set()); };
+  const selectedScenes = scenes.filter(s => selected.has(s.id));
+
+  async function handleBulkVisibility(isActive) {
+    const targets = selectedScenes.filter(s => !!s.isActive !== isActive);
+    if (!targets.length) return;
+    setBulkBusy(true);
+    try {
+      for (let i = 0; i < targets.length; i += 450) {
+        const batch = writeBatch(db);
+        targets.slice(i, i + 450).forEach(s =>
+          batch.update(doc(db, 'preset_scenes', s.id), { isActive }));
+        await batch.commit();
+      }
+      setNotice({ type: 'ok', text: `${isActive ? 'Showing' : 'Hid'} ${targets.length} scene${targets.length === 1 ? '' : 's'}.` });
+    } catch (e) { setNotice({ type: 'error', text: e.message }); }
+    finally { setBulkBusy(false); }
+  }
+
+  async function handleBulkDelete() {
+    const targets = selectedScenes;
+    if (!targets.length) return;
+    setBulkBusy(true);
+    let failed = 0;
+    await runPool(targets, DELETE_CONCURRENCY, async (s) => {
+      try {
+        await adminFetch('/api/admin-delete-scene', 'POST', { sceneId: s.id, publicId: s.publicId });
+      } catch { failed++; }
+    });
+    setBulkBusy(false);
+    setBulkDeleteOpen(false);
+    setNotice(failed
+      ? { type: 'error', text: `Deleted ${targets.length - failed} of ${targets.length}. ${failed} failed, try again.` }
+      : { type: 'ok', text: `Deleted ${targets.length} scene${targets.length === 1 ? '' : 's'}.` });
+    if (!failed) exitSelect();
+  }
 
   const chip = (active) => ({
     display: 'flex', alignItems: 'center', gap: 5,
@@ -736,35 +897,85 @@ function AdminScenes({ t, user, onTabChange }) {
     background: active ? 'rgba(233,30,140,0.2)' : t.bgBar,
     color:      active ? '#E91E8C' : t.textFaint,
   });
+  const toolBtn = (opts = {}) => ({
+    display: 'flex', alignItems: 'center', gap: 6,
+    padding: '8px 14px', borderRadius: 10, fontSize: 13, fontWeight: 600,
+    cursor: bulkBusy || opts.disabled ? 'not-allowed' : 'pointer',
+    fontFamily: "'Inter',sans-serif", whiteSpace: 'nowrap',
+    border: `1px solid ${opts.danger ? 'rgba(239,68,68,.35)' : t.border}`,
+    background: opts.danger ? 'rgba(239,68,68,.1)' : t.outlineBtn,
+    color: opts.danger ? '#f87171' : t.text,
+    opacity: bulkBusy || opts.disabled ? 0.5 : 1,
+  });
+
+  const pendingCount = uploadItems.filter(it => it.status !== 'done').length;
+  const canUpload = pendingCount > 0 && !uploading && uploadItems.every(it => it.title.trim());
 
   return (
     <div>
-      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 16 }}>
+      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap', marginBottom: 16 }}>
         <div>
           <h1 style={{ fontSize: 26, fontWeight: 800, color: t.text, marginBottom: 4 }}>Preset Scenes</h1>
           <p style={{ fontSize: 14, color: t.textMuted }}>
-            {activeCatId === 'all'
-              ? `${scenes.length} scenes · ${scenes.filter(s => s.isActive).length} active`
-              : `${filteredScenes.length} in "${activeCatName}"`}
+            {activeCatId === 'all' && visFilter === 'all'
+              ? `${scenes.length} scenes · ${visibleCount} active · ${hiddenCount} hidden`
+              : `${filteredScenes.length} shown${activeCatId !== 'all' ? ` in "${activeCatName}"` : ''}`}
           </p>
         </div>
-        <button onClick={() => setUploadOpen(true)} className="llb gb"
-          style={{ padding: '10px 20px', borderRadius: 12, fontSize: 14, fontWeight: 700 }}>
-          <Plus size={16} /> Upload Scene
-        </button>
+        <div style={{ display: 'flex', gap: 10 }}>
+          <button onClick={() => (selectMode ? exitSelect() : setSelectMode(true))}
+            style={toolBtn()} disabled={bulkBusy}>
+            {selectMode ? <><X size={14} /> Cancel</> : <><CheckSquare size={14} /> Select</>}
+          </button>
+          <button onClick={() => setUploadOpen(true)} className="llb gb"
+            style={{ padding: '10px 20px', borderRadius: 12, fontSize: 14, fontWeight: 700 }}>
+            <Plus size={16} /> Upload Scenes
+          </button>
+        </div>
+      </div>
+
+      {notice && (
+        <div style={{
+          display: 'flex', alignItems: 'center', gap: 10, marginBottom: 16,
+          padding: '10px 14px', borderRadius: 10, fontSize: 13,
+          background: notice.type === 'ok' ? 'rgba(74,222,128,0.1)' : 'rgba(239,68,68,0.1)',
+          border: `1px solid ${notice.type === 'ok' ? 'rgba(74,222,128,0.3)' : 'rgba(239,68,68,0.25)'}`,
+          color: notice.type === 'ok' ? '#4ade80' : '#f87171',
+        }}>
+          {notice.type === 'ok' ? <CheckCircle size={15} /> : <AlertCircle size={15} />}
+          <span style={{ flex: 1 }}>{notice.text}</span>
+          <button onClick={() => setNotice(null)} aria-label="Dismiss"
+            style={{ background: 'none', border: 'none', cursor: 'pointer', color: 'inherit', display: 'flex' }}>
+            <X size={14} />
+          </button>
+        </div>
+      )}
+
+      {/* Visibility filter */}
+      <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, marginBottom: 12, alignItems: 'center' }}>
+        <span style={{ fontSize: 12, fontWeight: 600, color: t.textFaint, marginRight: 2 }}>Visibility</span>
+        {[
+          ['all',     'All',     scenes.length, null],
+          ['visible', 'Visible', visibleCount,  Eye],
+          ['hidden',  'Hidden',  hiddenCount,   EyeOff],
+        ].map(([id, label, count, Icon]) => (
+          <button key={id} onClick={() => setVisFilter(id)} style={chip(visFilter === id)}>
+            {Icon && <Icon size={12} />} {label} <span style={badge(visFilter === id)}>{count}</span>
+          </button>
+        ))}
       </div>
 
       {/* Category filter chips — parent chips collapse/expand their subcategory chips */}
       <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, marginBottom: 24, alignItems: 'center' }}>
         <button onClick={() => setActiveCatId('all')} style={chip(activeCatId === 'all')}>
-          All <span style={badge(activeCatId === 'all')}>{scenes.length}</span>
+          All <span style={badge(activeCatId === 'all')}>{visScenes.length}</span>
         </button>
         {parents.map(parent => {
           const kids = childrenOf(parent.id);
           const isParentActive = activeCatId === parent.id;
           const total = kids.length > 0
-            ? kids.reduce((s, c) => s + scenes.filter(sc => sc.categoryId === c.id).length, 0)
-            : scenes.filter(s => s.categoryId === parent.id).length;
+            ? kids.reduce((s, c) => s + visScenes.filter(sc => sc.categoryId === c.id).length, 0)
+            : visScenes.filter(s => s.categoryId === parent.id).length;
           return (
             <Fragment key={parent.id}>
               <button onClick={() => setActiveCatId(parent.id)} style={chip(isParentActive)}>
@@ -774,7 +985,7 @@ function AdminScenes({ t, user, onTabChange }) {
               </button>
               {kids.map(child => {
                 const isChildActive = activeCatId === child.id;
-                const count = scenes.filter(s => s.categoryId === child.id).length;
+                const count = visScenes.filter(s => s.categoryId === child.id).length;
                 return (
                   <button key={child.id} onClick={() => setActiveCatId(child.id)} style={{
                     ...chip(isChildActive),
@@ -801,6 +1012,34 @@ function AdminScenes({ t, user, onTabChange }) {
         </button>
       </div>
 
+      {/* Bulk action bar */}
+      {selectMode && (
+        <div style={{
+          position: 'sticky', top: -36, zIndex: 5, marginBottom: 18,
+          display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap',
+          padding: '10px 14px', borderRadius: 14,
+          background: t.id === 'dark' ? '#1a0f2e' : '#fff',
+          border: '1px solid rgba(233,30,140,0.35)', boxShadow: '0 8px 24px rgba(0,0,0,0.18)',
+        }}>
+          <button onClick={selectAllShown} style={toolBtn({ disabled: !filteredScenes.length })} disabled={bulkBusy || !filteredScenes.length}>
+            {allShownSelected ? <CheckSquare size={14} /> : <Square size={14} />}
+            {allShownSelected ? 'Unselect shown' : `Select all shown (${filteredScenes.length})`}
+          </button>
+          <span style={{ fontSize: 13, fontWeight: 700, color: '#E91E8C', marginRight: 'auto' }}>
+            {selected.size} selected
+          </span>
+          <button onClick={() => handleBulkVisibility(true)} style={toolBtn({ disabled: !selected.size })} disabled={bulkBusy || !selected.size}>
+            <Eye size={14} /> Show
+          </button>
+          <button onClick={() => handleBulkVisibility(false)} style={toolBtn({ disabled: !selected.size })} disabled={bulkBusy || !selected.size}>
+            <EyeOff size={14} /> Hide
+          </button>
+          <button onClick={() => setBulkDeleteOpen(true)} style={toolBtn({ danger: true, disabled: !selected.size })} disabled={bulkBusy || !selected.size}>
+            <Trash2 size={14} /> Delete
+          </button>
+        </div>
+      )}
+
       {loading
         ? <div style={{ color: t.textMuted, fontSize: 14 }}>Loading scenes…</div>
         : filteredScenes.length === 0
@@ -811,22 +1050,33 @@ function AdminScenes({ t, user, onTabChange }) {
             }}>
               <ImageIcon size={40} color={t.textMuted} style={{ marginBottom: 16 }} />
               <div style={{ fontSize: 16, fontWeight: 700, color: t.text, marginBottom: 8 }}>
-                {activeCatId === 'all' ? 'No scenes yet' : `No scenes in "${activeCatName}"`}
+                {visFilter === 'hidden'
+                  ? 'No hidden scenes here'
+                  : activeCatId === 'all' ? 'No scenes yet' : `No scenes in "${activeCatName}"`}
               </div>
               <div style={{ fontSize: 14, color: t.textMuted }}>
-                {activeCatId === 'all'
-                  ? 'Upload your first background scene to get started.'
-                  : 'Upload a scene and assign it to this category.'}
+                {visFilter !== 'all'
+                  ? 'Try a different visibility filter.'
+                  : activeCatId === 'all'
+                    ? 'Upload your first background scene to get started.'
+                    : 'Upload a scene and assign it to this category.'}
               </div>
             </div>
           ) : (
             <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill,minmax(220px,1fr))', gap: 18 }}>
-              {filteredScenes.map((scene, i) => (
-                <div key={scene.id} style={{
-                  background: t.bgCard, border: `1px solid ${t.border}`,
-                  borderRadius: 16, overflow: 'hidden',
-                  opacity: scene.isActive ? 1 : 0.55, transition: 'opacity .2s',
-                }}>
+              {filteredScenes.map((scene, i) => {
+                const isSel = selected.has(scene.id);
+                return (
+                <div key={scene.id}
+                  onClick={selectMode ? () => toggleSelect(scene.id) : undefined}
+                  style={{
+                    background: t.bgCard,
+                    border: isSel ? '2px solid #E91E8C' : `1px solid ${t.border}`,
+                    margin: isSel ? -1 : 0,
+                    borderRadius: 16, overflow: 'hidden',
+                    cursor: selectMode ? 'pointer' : 'default',
+                    opacity: scene.isActive || isSel ? 1 : 0.55, transition: 'opacity .2s',
+                  }}>
                   <div style={{ position: 'relative', aspectRatio: '16/9', background: '#111', overflow: 'hidden' }}>
                     <img src={scene.thumbnailUrl || scene.imageUrl} alt={scene.title}
                       style={{ width: '100%', height: '100%', objectFit: 'cover', display: 'block' }} loading="lazy" />
@@ -838,6 +1088,16 @@ function AdminScenes({ t, user, onTabChange }) {
                         fontSize: 11, fontWeight: 700, color: '#fff', letterSpacing: '.5px',
                       }}>HIDDEN</div>
                     )}
+                    {selectMode && (
+                      <div style={{
+                        position: 'absolute', top: 7, right: 7, width: 24, height: 24, borderRadius: 7,
+                        display: 'flex', alignItems: 'center', justifyContent: 'center',
+                        background: isSel ? '#E91E8C' : 'rgba(0,0,0,0.55)',
+                        border: isSel ? 'none' : '1.5px solid rgba(255,255,255,0.7)', color: '#fff',
+                      }}>
+                        {isSel && <Check size={15} strokeWidth={3} />}
+                      </div>
+                    )}
                     {(() => {
                       const cat = categories.find(c => c.id === scene.categoryId);
                       if (!cat) return null;
@@ -848,7 +1108,7 @@ function AdminScenes({ t, user, onTabChange }) {
                           padding: '2px 8px', borderRadius: 20, fontSize: 10, fontWeight: 700,
                           background: 'rgba(0,0,0,0.55)', color: '#e2d9f3',
                           backdropFilter: 'blur(4px)', border: '1px solid rgba(255,255,255,0.12)',
-                          maxWidth: 'calc(100% - 14px)',
+                          maxWidth: 'calc(100% - 44px)',
                           overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap',
                         }}>
                           {par ? `${par.name} / ${cat.name}` : cat.name}
@@ -858,9 +1118,10 @@ function AdminScenes({ t, user, onTabChange }) {
                   </div>
                   <div style={{ padding: '12px 14px' }}>
                     <div style={{
-                      fontSize: 13, fontWeight: 700, color: t.text, marginBottom: 10,
+                      fontSize: 13, fontWeight: 700, color: t.text, marginBottom: selectMode ? 0 : 10,
                       overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap',
                     }}>{scene.title}</div>
+                    {!selectMode && (
                     <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
                       <div style={{ display: 'flex', gap: 4 }}>
                         <button onClick={() => handleReorder(scene, 'up')} disabled={i === 0} style={{
@@ -899,67 +1160,107 @@ function AdminScenes({ t, user, onTabChange }) {
                         </button>
                       </div>
                     </div>
+                    )}
                   </div>
                 </div>
-              ))}
+                );
+              })}
             </div>
           )
       }
 
-      {/* Upload modal */}
+      {/* Upload modal (one or many files) */}
       {uploadOpen && (
         <div style={{
           position: 'fixed', inset: 0, zIndex: 200,
           background: 'rgba(0,0,0,0.65)', backdropFilter: 'blur(5px)',
           display: 'flex', alignItems: 'center', justifyContent: 'center', padding: 20,
-        }} onClick={closeUpload}>
+        }} onClick={() => closeUpload()}>
           <div onClick={e => e.stopPropagation()} style={{
             background: t.id === 'dark' ? '#110a1f' : '#fff',
-            border: `1px solid ${t.border}`, borderRadius: 24, padding: '32px',
-            width: '100%', maxWidth: 480, boxShadow: '0 30px 80px rgba(0,0,0,0.45)',
+            border: `1px solid ${t.border}`, borderRadius: 24, padding: '28px',
+            width: '100%', maxWidth: 560, maxHeight: 'calc(100vh - 40px)',
+            display: 'flex', flexDirection: 'column',
+            boxShadow: '0 30px 80px rgba(0,0,0,0.45)',
           }}>
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 24 }}>
-              <div style={{ fontSize: 20, fontWeight: 800, color: t.text }}>Upload Scene</div>
-              <button onClick={closeUpload} style={{ background: 'none', border: 'none', cursor: 'pointer', color: t.textMuted }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 20 }}>
+              <div style={{ fontSize: 20, fontWeight: 800, color: t.text }}>
+                Upload Scenes{uploadItems.length > 0 && <span style={{ color: t.textMuted, fontWeight: 600 }}> · {uploadItems.length}</span>}
+              </div>
+              <button onClick={() => closeUpload()} style={{ background: 'none', border: 'none', cursor: 'pointer', color: t.textMuted }}>
                 <X size={20} />
               </button>
             </div>
+
             <div onDragOver={e => e.preventDefault()} onDrop={handleFileDrop}
-              onClick={() => fileRef.current?.click()}
+              onClick={() => !uploading && fileRef.current?.click()}
               style={{
-                borderRadius: 14, border: `2px dashed ${uploadPreview ? '#E91E8C' : t.border}`,
-                cursor: 'pointer', overflow: 'hidden',
-                background: uploadPreview ? 'transparent' : t.bgBar,
-                marginBottom: 16, aspectRatio: '16/9',
-                display: 'flex', alignItems: 'center', justifyContent: 'center',
+                borderRadius: 14, border: `2px dashed ${t.border}`,
+                cursor: uploading ? 'default' : 'pointer', background: t.bgBar,
+                marginBottom: 16, padding: uploadItems.length ? '14px' : '36px 20px',
+                textAlign: 'center', flexShrink: 0,
               }}>
-              {uploadPreview
-                ? <img src={uploadPreview} alt="" style={{ width: '100%', height: '100%', objectFit: 'cover', display: 'block' }} />
-                : (
-                  <div style={{ textAlign: 'center', padding: 20 }}>
-                    <Upload size={32} color={t.textMuted} style={{ marginBottom: 10 }} />
-                    <div style={{ fontSize: 14, fontWeight: 600, color: t.text }}>Drop image here</div>
-                    <div style={{ fontSize: 12, color: t.textMuted, marginTop: 4 }}>or click to browse · JPG, PNG, WebP</div>
-                  </div>
-                )
-              }
-              <input ref={fileRef} type="file" accept="image/*" style={{ display: 'none' }}
-                onChange={e => pickFile(e.target.files?.[0])} />
+              <Upload size={uploadItems.length ? 18 : 32} color={t.textMuted} style={{ marginBottom: uploadItems.length ? 4 : 10 }} />
+              <div style={{ fontSize: 14, fontWeight: 600, color: t.text }}>
+                {uploadItems.length ? 'Add more images' : 'Drop images here'}
+              </div>
+              <div style={{ fontSize: 12, color: t.textMuted, marginTop: 4 }}>
+                or click to browse · select several at once · JPG, PNG, WebP
+              </div>
+              <input ref={fileRef} type="file" accept="image/*" multiple style={{ display: 'none' }}
+                onChange={e => { addFiles(e.target.files); e.target.value = ''; }} />
             </div>
-            <input value={uploadTitle} onChange={e => setUploadTitle(e.target.value)}
-              placeholder="Scene title (e.g. Marble Studio)"
-              style={{
-                width: '100%', padding: '11px 14px', borderRadius: 10,
-                border: `1px solid ${t.border}`, background: t.bgCard,
-                color: t.text, fontSize: 14, fontFamily: "'Inter',sans-serif",
-                outline: 'none', marginBottom: 12, boxSizing: 'border-box',
-              }} />
+
+            {uploadItems.length > 0 && (
+              <div style={{ overflowY: 'auto', margin: '0 -4px 14px', padding: '0 4px', display: 'flex', flexDirection: 'column', gap: 8 }}>
+                <div style={{ fontSize: 12, color: t.textMuted }}>
+                  Titles come from the file names. Edit any of them before uploading.
+                </div>
+                {uploadItems.map(it => (
+                  <div key={it.key} style={{
+                    display: 'flex', alignItems: 'center', gap: 10, padding: 8, borderRadius: 12,
+                    border: `1px solid ${it.status === 'error' ? 'rgba(239,68,68,0.4)' : t.border}`,
+                    background: t.bgCard,
+                  }}>
+                    <img src={it.preview} alt="" style={{ width: 64, height: 36, objectFit: 'cover', borderRadius: 6, flexShrink: 0, background: '#111' }} />
+                    <div style={{ flex: 1, minWidth: 0 }}>
+                      <input value={it.title} disabled={uploading || it.status === 'done'}
+                        onChange={e => updateItem(it.key, { title: e.target.value })}
+                        aria-label={`Title for ${it.file.name}`} placeholder="Scene title"
+                        style={{
+                          width: '100%', padding: '7px 10px', borderRadius: 8,
+                          border: `1px solid ${it.title.trim() ? t.border : 'rgba(239,68,68,0.5)'}`,
+                          background: t.bgBar, color: t.text, fontSize: 13,
+                          fontFamily: "'Inter',sans-serif", outline: 'none', boxSizing: 'border-box',
+                        }} />
+                      <div style={{
+                        fontSize: 11, marginTop: 3, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap',
+                        color: it.status === 'error' ? '#f87171' : t.textFaint,
+                      }}>
+                        {it.status === 'error' ? it.error : it.file.name}
+                      </div>
+                    </div>
+                    <div style={{ width: 26, display: 'flex', justifyContent: 'center', flexShrink: 0 }}>
+                      {it.status === 'uploading' && <Loader size={15} color="#E91E8C" style={{ animation: 'spin 1s linear infinite' }} />}
+                      {it.status === 'done' && <CheckCircle size={16} color="#4ade80" />}
+                      {(it.status === 'pending' || it.status === 'error') && !uploading && (
+                        <button onClick={() => removeItem(it.key)} title="Remove"
+                          style={{ background: 'none', border: 'none', cursor: 'pointer', color: t.textMuted, display: 'flex' }}>
+                          <X size={15} />
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+
             <Select
               value={uploadCatId}
               onChange={setUploadCatId}
               placeholder="— Select category —"
               ariaLabel="Scene category"
-              style={{ width: '100%', marginBottom: 20 }}
+              style={{ width: '100%', marginBottom: 16, flexShrink: 0 }}
               options={[
                 { value: '', label: '— Select category —' },
                 ...parents.filter(p => isLeaf(p)).map(cat => ({ value: cat.id, label: cat.name })),
@@ -971,20 +1272,22 @@ function AdminScenes({ t, user, onTabChange }) {
             />
             {uploadError && (
               <div style={{
-                marginBottom: 16, padding: '10px 14px', borderRadius: 10,
+                marginBottom: 14, padding: '10px 14px', borderRadius: 10, flexShrink: 0,
                 background: 'rgba(239,68,68,0.1)', border: '1px solid rgba(239,68,68,0.25)',
                 fontSize: 13, color: '#f87171',
               }}>{uploadError}</div>
             )}
-            <button onClick={handleUpload} disabled={!uploadFile || !uploadTitle.trim() || uploading}
+            <button onClick={handleUpload} disabled={!canUpload}
               className="llb gb"
               style={{
-                width: '100%', justifyContent: 'center', padding: '13px',
+                width: '100%', justifyContent: 'center', padding: '13px', flexShrink: 0,
                 borderRadius: 12, fontSize: 15, fontWeight: 700,
-                opacity: (!uploadFile || !uploadTitle.trim() || uploading) ? 0.5 : 1,
-                cursor: (!uploadFile || !uploadTitle.trim() || uploading) ? 'not-allowed' : 'pointer',
+                opacity: canUpload ? 1 : 0.5,
+                cursor: canUpload ? 'pointer' : 'not-allowed',
               }}>
-              {uploading ? 'Uploading…' : 'Upload Scene'}
+              {uploading
+                ? `Uploading… ${uploadItems.filter(i => i.status === 'done').length}/${uploadItems.length}`
+                : pendingCount > 1 ? `Upload ${pendingCount} Scenes` : 'Upload Scene'}
             </button>
           </div>
         </div>
@@ -995,6 +1298,13 @@ function AdminScenes({ t, user, onTabChange }) {
           message={`Delete "${deleteConfirm.title}"? The image will be removed from Cloudinary and will no longer appear in the app.`}
           confirmLabel="Delete" danger loading={!!deletingId}
           onConfirm={handleDelete} onCancel={() => setDeleteConfirm(null)} />
+      )}
+
+      {bulkDeleteOpen && (
+        <ConfirmModal t={t} title={`Delete ${selected.size} scene${selected.size === 1 ? '' : 's'}?`}
+          message="The images will be removed from Cloudinary and will no longer appear in the app. This can't be undone."
+          confirmLabel={`Delete ${selected.size}`} danger loading={bulkBusy}
+          onConfirm={handleBulkDelete} onCancel={() => !bulkBusy && setBulkDeleteOpen(false)} />
       )}
     </div>
   );
@@ -1285,6 +1595,197 @@ function AdminCategories({ t }) {
           message={`Delete "${deleteConfirm.name}"? This cannot be undone.`}
           confirmLabel="Delete" danger loading={deleting}
           onConfirm={confirmDelete} onCancel={() => setDeleteConfirm(null)} />
+      )}
+    </div>
+  );
+}
+
+/* ─── messages tab (contact form) ────────────────────────────── */
+const MSG_FILTERS = [
+  { id: 'new',      label: 'New',      Icon: Inbox   },
+  { id: 'read',     label: 'Read',     Icon: Mail    },
+  { id: 'archived', label: 'Archived', Icon: Archive },
+  { id: 'all',      label: 'All',      Icon: null    },
+];
+
+function AdminMessages({ t }) {
+  const [messages, setMessages] = useState([]);
+  const [loading, setLoading]   = useState(true);
+  const [error, setError]       = useState('');
+  const [filter, setFilter]     = useState('new');
+  const [search, setSearch]     = useState('');
+  const [openId, setOpenId]     = useState(null);
+  const [deleteTarget, setDeleteTarget] = useState(null);
+  const [deleting, setDeleting] = useState(false);
+
+  useEffect(() => {
+    const q = query(collection(db, 'contact_messages'), orderBy('createdAt', 'desc'), limit(500));
+    return onSnapshot(q, snap => {
+      setMessages(snap.docs.map(d => ({ id: d.id, ...d.data() })));
+      setLoading(false); setError('');
+    }, e => { setError(e.message); setLoading(false); });
+  }, []);
+
+  const counts = {
+    new:      messages.filter(m => m.status === 'new').length,
+    read:     messages.filter(m => m.status === 'read').length,
+    archived: messages.filter(m => m.status === 'archived').length,
+    all:      messages.length,
+  };
+
+  const q = search.trim().toLowerCase();
+  const shown = messages
+    .filter(m => filter === 'all' || m.status === filter)
+    .filter(m => !q || [m.name, m.email, m.message, topicLabel(m.topic)]
+      .some(v => String(v || '').toLowerCase().includes(q)));
+
+  const setStatus = (m, status) =>
+    updateDoc(doc(db, 'contact_messages', m.id), { status }).catch(e => setError(e.message));
+
+  function toggleOpen(m) {
+    const opening = openId !== m.id;
+    setOpenId(opening ? m.id : null);
+    if (opening && m.status === 'new') setStatus(m, 'read');
+  }
+
+  async function handleDelete() {
+    if (!deleteTarget) return;
+    setDeleting(true);
+    try {
+      await deleteDoc(doc(db, 'contact_messages', deleteTarget.id));
+      if (openId === deleteTarget.id) setOpenId(null);
+      setDeleteTarget(null);
+    } catch (e) { setError(e.message); setDeleteTarget(null); }
+    finally { setDeleting(false); }
+  }
+
+  const fmt = ts => (ts?.seconds ? new Date(ts.seconds * 1000).toLocaleString() : '—');
+  const chip = (active) => ({
+    display: 'flex', alignItems: 'center', gap: 6,
+    padding: '6px 12px', borderRadius: 20, fontSize: 12, fontWeight: 600,
+    cursor: 'pointer', whiteSpace: 'nowrap', fontFamily: "'Inter',sans-serif",
+    border:     active ? '1px solid #E91E8C' : `1px solid ${t.border}`,
+    background: active ? 'rgba(233,30,140,0.12)' : t.outlineBtn,
+    color:      active ? '#E91E8C' : t.textMuted,
+  });
+  const actBtn = (danger) => ({
+    display: 'inline-flex', alignItems: 'center', gap: 6,
+    padding: '7px 12px', borderRadius: 9, fontSize: 12, fontWeight: 600,
+    cursor: 'pointer', fontFamily: "'Inter',sans-serif", textDecoration: 'none',
+    border: `1px solid ${danger ? 'rgba(239,68,68,.35)' : t.border}`,
+    background: danger ? 'rgba(239,68,68,.08)' : t.outlineBtn,
+    color: danger ? '#f87171' : t.text,
+  });
+
+  return (
+    <div>
+      <div style={{ marginBottom: 20 }}>
+        <h1 style={{ fontSize: 26, fontWeight: 800, color: t.text, marginBottom: 4 }}>Messages</h1>
+        <p style={{ fontSize: 14, color: t.textMuted }}>
+          Sent from the Contact page · {counts.new} new · {counts.all} total
+        </p>
+      </div>
+
+      <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center', marginBottom: 16 }}>
+        {MSG_FILTERS.map(({ id, label, Icon }) => (
+          <button key={id} onClick={() => setFilter(id)} style={chip(filter === id)}>
+            {Icon && <Icon size={12} />} {label}
+            <span style={{
+              padding: '1px 6px', borderRadius: 10, fontSize: 10, fontWeight: 700,
+              background: filter === id ? 'rgba(233,30,140,0.2)' : t.bgBar,
+              color: filter === id ? '#E91E8C' : t.textFaint,
+            }}>{counts[id]}</span>
+          </button>
+        ))}
+        <div style={{ position: 'relative', marginLeft: 'auto', minWidth: 200, flex: '0 1 280px' }}>
+          <Search size={14} color={t.textMuted} style={{ position: 'absolute', left: 11, top: '50%', transform: 'translateY(-50%)' }} />
+          <input value={search} onChange={e => setSearch(e.target.value)} placeholder="Search messages"
+            style={{
+              width: '100%', boxSizing: 'border-box', padding: '8px 12px 8px 32px', borderRadius: 10,
+              border: `1px solid ${t.border}`, background: t.bgCard, color: t.text,
+              fontSize: 13, fontFamily: "'Inter',sans-serif", outline: 'none',
+            }} />
+        </div>
+      </div>
+
+      {error && (
+        <div style={{
+          marginBottom: 16, padding: '10px 14px', borderRadius: 10,
+          background: 'rgba(239,68,68,0.1)', border: '1px solid rgba(239,68,68,0.25)',
+          fontSize: 13, color: '#f87171',
+        }}>{error}</div>
+      )}
+
+      <div style={{ background: t.bgCard, border: `1px solid ${t.border}`, borderRadius: 16, overflow: 'hidden' }}>
+        {loading
+          ? <div style={{ padding: 40, textAlign: 'center', color: t.textMuted, fontSize: 14 }}>Loading…</div>
+          : shown.length === 0
+            ? <div style={{ padding: 40, textAlign: 'center', color: t.textMuted, fontSize: 14 }}>
+                {q ? 'No messages match your search.' : filter === 'new' ? 'No new messages. You\'re all caught up.' : 'No messages here.'}
+              </div>
+            : shown.map(m => {
+              const isOpen = openId === m.id;
+              const isNew  = m.status === 'new';
+              const reply  = `mailto:${m.email}?subject=${encodeURIComponent(`Re: ${topicLabel(m.topic)} — Lite Layers`)}`;
+              return (
+                <div key={m.id} style={{ borderBottom: `1px solid ${t.border}` }}>
+                  <button onClick={() => toggleOpen(m)} style={{
+                    width: '100%', textAlign: 'left', display: 'flex', alignItems: 'center', gap: 12,
+                    padding: '14px 20px', background: isOpen ? t.bgBar : 'transparent',
+                    border: 'none', cursor: 'pointer', fontFamily: "'Inter',sans-serif",
+                  }}>
+                    <span style={{
+                      width: 8, height: 8, borderRadius: '50%', flexShrink: 0,
+                      background: isNew ? '#E91E8C' : 'transparent',
+                    }} />
+                    <div style={{ minWidth: 0, flex: 1 }}>
+                      <div style={{ display: 'flex', gap: 8, alignItems: 'baseline', flexWrap: 'wrap' }}>
+                        <span style={{ fontSize: 14, fontWeight: isNew ? 800 : 600, color: t.text }}>{m.name}</span>
+                        <span style={{ fontSize: 12, color: t.textMuted }}>{m.email}</span>
+                      </div>
+                      <div style={{
+                        fontSize: 13, color: t.textMuted, marginTop: 3,
+                        overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap',
+                      }}>{m.message}</div>
+                    </div>
+                    <span style={{
+                      padding: '2px 9px', borderRadius: 20, fontSize: 11, fontWeight: 600, whiteSpace: 'nowrap',
+                      background: 'rgba(123,47,190,0.15)', color: '#b78cf0',
+                    }}>{topicLabel(m.topic)}</span>
+                    <span style={{ fontSize: 11, color: t.textMuted, whiteSpace: 'nowrap' }}>{fmt(m.createdAt)}</span>
+                  </button>
+                  {isOpen && (
+                    <div style={{ padding: '4px 20px 18px 40px', background: t.bgBar }}>
+                      <div style={{
+                        fontSize: 14, lineHeight: 1.7, color: t.text, whiteSpace: 'pre-wrap',
+                        overflowWrap: 'anywhere', marginBottom: 14,
+                      }}>{m.message}</div>
+                      <div style={{ fontSize: 12, color: t.textFaint, marginBottom: 14 }}>
+                        {m.uid ? `Signed-in user · uid ${m.uid}` : 'Sent without signing in'}
+                      </div>
+                      <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
+                        <a href={reply} style={actBtn()}><Reply size={13} /> Reply by email</a>
+                        {m.status !== 'new' && (
+                          <button onClick={() => setStatus(m, 'new')} style={actBtn()}><Inbox size={13} /> Mark as new</button>
+                        )}
+                        {m.status === 'archived'
+                          ? <button onClick={() => setStatus(m, 'read')} style={actBtn()}><Mail size={13} /> Unarchive</button>
+                          : <button onClick={() => setStatus(m, 'archived')} style={actBtn()}><Archive size={13} /> Archive</button>}
+                        <button onClick={() => setDeleteTarget(m)} style={actBtn(true)}><Trash2 size={13} /> Delete</button>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              );
+            })
+        }
+      </div>
+
+      {deleteTarget && (
+        <ConfirmModal t={t} title="Delete message"
+          message={`Delete the message from ${deleteTarget.name} (${deleteTarget.email})? This can't be undone.`}
+          confirmLabel="Delete" danger loading={deleting}
+          onConfirm={handleDelete} onCancel={() => !deleting && setDeleteTarget(null)} />
       )}
     </div>
   );
@@ -1733,7 +2234,7 @@ function AdminHeader({ t, active, isDark, toggle, isMobile, menuOpen, onMenuTogg
 }
 
 /* ─── main ───────────────────────────────────────────────────── */
-const VALID_TABS = ['overview', 'users', 'scenes', 'categories', 'revenue', 'settings'];
+const VALID_TABS = ['overview', 'users', 'scenes', 'categories', 'messages', 'revenue', 'settings'];
 
 export default function AdminPage() {
   const { t, isDark, toggle } = useT();
@@ -1814,6 +2315,11 @@ export default function AdminPage() {
           {visited.current.has('categories') && (
             <div style={{ display: active === 'categories' ? 'block' : 'none' }}>
               <AdminCategories t={t} />
+            </div>
+          )}
+          {visited.current.has('messages') && (
+            <div style={{ display: active === 'messages' ? 'block' : 'none' }}>
+              <AdminMessages t={t} />
             </div>
           )}
           {visited.current.has('revenue') && (
